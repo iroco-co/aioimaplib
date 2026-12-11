@@ -740,6 +740,31 @@ class IMAP4:
         await self._client_task
         await self.protocol.wait('AUTH|NONAUTH')
 
+    async def wait_connected(self) -> None:
+        """Wait until the connection (and, for IMAP4_SSL, the TLS handshake) is established.
+
+        Raises the connection error (refused connection, failed DNS lookup, TLS handshake or
+        certificate error) as soon as it happens, without waiting for the server greeting.
+        Bounded by ``timeout`` like the other client calls. A timeout here does not cancel
+        the connection attempt; call :meth:`abort` to give it up."""
+        await asyncio.wait_for(asyncio.shield(self._client_task), self.timeout)
+
+    def is_connecting(self) -> bool:
+        """True while the connection (and TLS handshake) is still in progress."""
+        return not self._client_task.done()
+
+    def abort(self) -> None:
+        """Give up the client without the IMAP LOGOUT exchange.
+
+        Cancels a connection that is still in progress, so its socket is closed now rather
+        than when the connect attempt times out, and closes the transport of an established
+        one. Synchronous, so it is safe to call on a cancellation path."""
+        if not self._client_task.done():
+            self._client_task.cancel()
+        transport = self.protocol.transport if self.protocol is not None else None
+        if transport is not None:
+            transport.close()
+
     async def login(self, user: str, password: str) -> Response:
         return await asyncio.wait_for(self.protocol.login(user, password), self.timeout)
 
