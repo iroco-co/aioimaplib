@@ -520,6 +520,126 @@ async def test_idle_error_response(with_server):
 
 
 @pytest.mark.asyncio()
+async def test_idle_start_when_server_closes_connection(with_server):
+    conn_lost = asyncio.Event()
+    conn_lost_args = []
+
+    def on_conn_lost(exc):
+        conn_lost_args.append(exc)
+        conn_lost.set()
+
+    imap_client = aioimaplib.IMAP4(
+        port=12345,
+        loop=asyncio.get_running_loop(),
+        timeout=3,
+        conn_lost_cb=on_conn_lost,
+    )
+    await imap_client.wait_hello_from_server()
+    await imap_client.login('user', 'pass')
+    await imap_client.select()
+
+    conn = with_server.get_connection('user')
+
+    def idle_bye_and_close(tag, *args):
+        conn.send_untagged_line('BYE timeout')
+        conn.transport.close()
+
+    conn.idle = idle_bye_and_close
+
+    with pytest.raises(Abort, match='connection lost'):
+        await asyncio.wait_for(imap_client.idle_start(timeout=5), 1)
+
+    assert not imap_client.has_pending_idle()
+    await asyncio.wait_for(conn_lost.wait(), 1)
+    assert [None] == conn_lost_args
+
+
+@pytest.mark.asyncio()
+async def test_idle_start_when_connection_already_lost(with_server):
+    conn_lost = asyncio.Event()
+    imap_client = aioimaplib.IMAP4(
+        port=12345,
+        loop=asyncio.get_running_loop(),
+        timeout=3,
+        conn_lost_cb=lambda _: conn_lost.set(),
+    )
+    await imap_client.wait_hello_from_server()
+    await imap_client.login('user', 'pass')
+    await imap_client.select()
+
+    conn = with_server.get_connection('user')
+    conn.send_untagged_line('BYE timeout')
+    conn.transport.close()
+    await asyncio.wait_for(conn_lost.wait(), 1)
+
+    with pytest.raises(Abort, match='connection lost'):
+        await asyncio.wait_for(imap_client.idle_start(timeout=5), 1)
+
+
+@pytest.mark.asyncio()
+async def test_established_idle_fails_when_connection_is_lost(with_server):
+    imap_client = await login_user_async('user', 'pass', select=True)
+
+    idle = await imap_client.idle_start(timeout=5)
+    conn = with_server.get_connection('user')
+    conn.send_untagged_line('BYE timeout')
+    conn.transport.close()
+
+    with pytest.raises(Abort, match='connection lost'):
+        await asyncio.wait_for(idle, 1)
+
+    assert not imap_client.has_pending_idle()
+
+
+@pytest.mark.asyncio()
+async def test_pending_commands_fail_when_connection_is_lost():
+    loop = asyncio.get_running_loop()
+    cb_calls = []
+    protocol = IMAP4ClientProtocol(loop, conn_lost_cb=cb_calls.append)
+    protocol.state = aioimaplib.SELECTED
+
+    idle_cmd = IdleCommand('TAG1', protocol.idle_queue, loop=loop)
+    search_cmd = Command('SEARCH', 'TAG2', 'ALL', loop=loop)
+    protocol.pending_sync_command = idle_cmd
+    protocol.pending_async_commands['SEARCH'] = search_cmd
+
+    exc = ConnectionResetError('reset by peer')
+    protocol.connection_lost(exc)
+
+    assert protocol.pending_sync_command is None
+    assert {} == protocol.pending_async_commands
+    assert [exc] == cb_calls
+
+    with pytest.raises(Abort, match='connection lost: reset by peer'):
+        await asyncio.wait_for(idle_cmd.wait(), 1)
+
+    with pytest.raises(Abort, match='connection lost: reset by peer'):
+        await asyncio.wait_for(search_cmd.wait(), 1)
+
+
+@pytest.mark.asyncio()
+async def test_sync_command_waiting_on_async_command_fails_when_connection_is_lost():
+    loop = asyncio.get_running_loop()
+    protocol = IMAP4ClientProtocol(loop)
+    protocol.state = aioimaplib.SELECTED
+    protocol.capabilities.add('IDLE')
+    protocol.send = MagicMock()
+
+    search_cmd = Command('SEARCH', 'TAG1', 'ALL', loop=loop)
+    protocol.pending_async_commands['SEARCH'] = search_cmd
+
+    idle_task = asyncio.create_task(protocol.idle())
+    await asyncio.sleep(0)
+
+    protocol.connection_lost(None)
+
+    with pytest.raises(Abort, match='connection lost'):
+        await asyncio.wait_for(idle_task, 1)
+
+    protocol.send.assert_not_called()
+
+
+@pytest.mark.asyncio()
 async def test_store_and_search_by_keyword(with_server):
     with_server.receive(Mail.create(['user']))
     with_server.receive(Mail.create(['user']))

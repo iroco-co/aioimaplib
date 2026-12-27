@@ -340,6 +340,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         self.incomplete_line = b''
         self.current_command = None
         self.conn_lost_cb = conn_lost_cb
+        self._connection_lost_reason: Optional[str] = None
         self.tasks: set[Future] = set()
 
         self.tagnum = 0
@@ -347,6 +348,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
 
     def connection_made(self, transport: BaseTransport) -> None:
         self.transport = transport
+        self._connection_lost_reason = None
         self.state = CONNECTED
 
     def data_received(self, d: bytes) -> None:
@@ -361,6 +363,19 @@ class IMAP4ClientProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Optional[Exception]) -> None:
         log.debug('connection lost: %s', exc)
+        reason = 'connection lost: %s' % exc if exc is not None else 'connection lost'
+        self._connection_lost_reason = reason
+        pending_commands: List[Command] = []
+        if self.pending_sync_command is not None:
+            pending_commands.append(self.pending_sync_command)
+            self.pending_sync_command = None
+        pending_commands.extend(self.pending_async_commands.values())
+        self.pending_async_commands.clear()
+        for command in pending_commands:
+            if not command._event.is_set():
+                if command._exception is None:
+                    command._exception = Abort(reason)
+                command.close(reason.encode(), 'KO')
         if self.conn_lost_cb is not None:
             self.conn_lost_cb(exc)
 
@@ -427,16 +442,26 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         if self.state not in Commands.get(command.name).valid_states:
             raise Abort('command %s illegal in state %s' % (command.name, self.state))
 
+        if self._connection_lost_reason is not None:
+            command._timer.cancel()
+            raise Abort(self._connection_lost_reason)
+
         if self.pending_sync_command is not None:
             await self.pending_sync_command.wait()
 
         if Commands.get(command.name).exec == Exec.is_sync:
             if self.pending_async_commands:
                 await self.wait_async_pending_commands()
+            if self._connection_lost_reason is not None:
+                command._timer.cancel()
+                raise Abort(self._connection_lost_reason)
             self.pending_sync_command = command
         else:
             if self.pending_async_commands.get(command.untagged_resp_name) is not None:
                 await self.pending_async_commands[command.untagged_resp_name].wait()
+            if self._connection_lost_reason is not None:
+                command._timer.cancel()
+                raise Abort(self._connection_lost_reason)
             self.pending_async_commands[command.untagged_resp_name] = command
 
         self.send(str(command), scrub=scrub)
@@ -627,7 +652,9 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         return await self.execute(Command(name, self.new_tag(), *args, loop=self.loop))
 
     async def wait_async_pending_commands(self) -> None:
-        await asyncio.wait([asyncio.ensure_future(cmd.wait()) for cmd in self.pending_async_commands.values()])
+        if self.pending_async_commands:
+            await asyncio.gather(*(cmd.wait() for cmd in self.pending_async_commands.values()),
+                                 return_exceptions=True)
 
     async def wait(self, state_regexp: str) -> None:
         state_re = re.compile(state_regexp)
@@ -802,6 +829,7 @@ class IMAP4:
         await asyncio.wait({idle, wait_for_ack}, return_when=asyncio.FIRST_COMPLETED)
         if not self.has_pending_idle():
             wait_for_ack.cancel()
+            await idle
             raise Abort('server returned error to IDLE command')
 
         def start_stop_wait_server_push():
