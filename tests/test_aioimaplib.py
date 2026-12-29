@@ -841,3 +841,53 @@ async def test_wait_hello_from_server_raises_ssl_error(with_ssl_server):
 
     with pytest.raises(ssl.SSLCertVerificationError):
         await asyncio.wait_for(imap_client.wait_hello_from_server(), 2)
+
+
+@pytest.mark.asyncio()
+async def test_wait_connected_raises_connection_error():
+    imap_client = aioimaplib.IMAP4(port=12345, loop=asyncio.get_running_loop(), timeout=3)
+
+    with pytest.raises(ConnectionRefusedError):
+        await asyncio.wait_for(imap_client.wait_connected(), 2)
+    assert not imap_client.is_connecting()
+
+
+@pytest.mark.asyncio()
+async def test_wait_connected_raises_ssl_error(with_ssl_server):
+    imap_client = aioimaplib.IMAP4_SSL(port=12345, loop=asyncio.get_running_loop(), timeout=3)
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.wait_for(imap_client.wait_connected(), 2)
+
+
+@pytest.mark.asyncio()
+async def test_wait_connected_then_hello(with_server):
+    imap_client = aioimaplib.IMAP4(port=12345, loop=asyncio.get_running_loop(), timeout=3)
+
+    await asyncio.wait_for(imap_client.wait_connected(), 2)
+    assert not imap_client.is_connecting()
+    await asyncio.wait_for(imap_client.wait_hello_from_server(), 2)
+    assert 'NONAUTH' == imap_client.protocol.state
+
+
+@pytest.mark.asyncio()
+async def test_abort_closes_an_established_connection(with_server):
+    imap_client = aioimaplib.IMAP4(port=12345, loop=asyncio.get_running_loop(), timeout=3)
+    await asyncio.wait_for(imap_client.wait_hello_from_server(), 2)
+
+    imap_client.abort()
+
+    assert imap_client.protocol.transport.is_closing()
+
+
+@pytest.mark.asyncio()
+async def test_abort_cancels_a_pending_connection():
+    # no await between creation and abort, so the connect task has not run yet
+    imap_client = aioimaplib.IMAP4(port=12345, loop=asyncio.get_running_loop(), timeout=3)
+    assert imap_client.is_connecting()
+
+    imap_client.abort()
+
+    with pytest.raises(asyncio.CancelledError):
+        await imap_client._client_task
+    assert not imap_client.is_connecting()
