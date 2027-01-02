@@ -322,6 +322,7 @@ def change_state(coro: Callable[..., Coroutine[Any, Any, Optional[Response]]]):
 literal_data_re = re.compile(rb'.*\{(?P<size>\d+)\}$')
 message_data_re = re.compile(rb'[0-9]+ ((FETCH)|(EXPUNGE))')
 tagged_status_response_re = re.compile(rb'[A-Z0-9]+ ((OK)|(NO)|(BAD))')
+uid_validity_re = re.compile(rb'OK \[UIDVALIDITY (?P<uid_validity>\d+)\]', re.IGNORECASE)
 
 
 class IMAP4ClientProtocol(asyncio.Protocol):
@@ -331,6 +332,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         self.state = STARTED
         self.state_condition = asyncio.Condition()
         self.capabilities = set()
+        self.uid_validity: Optional[int] = None
         self.pending_async_commands = dict()
         self.pending_sync_command = None
         self.idle_queue = asyncio.Queue()
@@ -508,11 +510,16 @@ class IMAP4ClientProtocol(asyncio.Protocol):
 
     @change_state
     async def select(self, mailbox='INBOX') -> Response:
+        self.uid_validity = None
         response = await self.execute(
             Command('SELECT', self.new_tag(), mailbox, loop=self.loop))
 
         if 'OK' == response.result:
             self.state = SELECTED
+            for line in response.lines:
+                if match := uid_validity_re.match(line):
+                    self.uid_validity = int(match.group('uid_validity'))
+                    break
         return response
 
     @change_state
@@ -520,6 +527,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         response = await self.execute(Command('CLOSE', self.new_tag(), loop=self.loop))
         if response.result == 'OK':
             self.state = AUTH
+            self.uid_validity = None
         return response
 
     async def idle(self) -> Response:
@@ -732,6 +740,11 @@ class IMAP4:
     def get_state(self) -> str:
         return self.protocol.state
 
+    @property
+    def uid_validity(self) -> Optional[int]:
+        """UIDVALIDITY of the mailbox opened with select(), or None if there is none or the server did not send it."""
+        return self.protocol.uid_validity
+
     async def wait_hello_from_server(self) -> None:
         await asyncio.wait_for(self._wait_connection_and_hello(), self.timeout)
 
@@ -828,6 +841,7 @@ class IMAP4:
         return await asyncio.wait_for(self.protocol.simple_command('CHECK'), self.timeout)
 
     async def examine(self, mailbox: str = 'INBOX') -> Response:
+        self.protocol.uid_validity = None  # examine opens another mailbox
         return await asyncio.wait_for(self.protocol.simple_command('EXAMINE', mailbox), self.timeout)
 
     async def status(self, mailbox: str, names: str) -> Response:
