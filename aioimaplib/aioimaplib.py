@@ -427,6 +427,8 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         if self.state not in Commands.get(command.name).valid_states:
             raise Abort('command %s illegal in state %s' % (command.name, self.state))
 
+        command._timer.cancel()  # the timeout starts when the command is sent
+
         if self.pending_sync_command is not None:
             await self.pending_sync_command.wait()
 
@@ -440,6 +442,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
             self.pending_async_commands[command.untagged_resp_name] = command
 
         self.send(str(command), scrub=scrub)
+        command._reset_timer()
         try:
             await command.wait()
         except CommandTimeout:
