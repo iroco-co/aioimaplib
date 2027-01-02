@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from aioimaplib import Command, CommandTimeout, STOP_WAIT_SERVER_PUSH, AioImapException, Response
-from aioimaplib.imap_testing_server import ImapProtocol
+from aioimaplib.imap_testing_server import ImapProtocol, Mail
 from tests.server_fixture import with_server, login_user_async, advance_time
 
 
@@ -130,6 +130,31 @@ async def test_when_sync_commands_timeout__they_should_be_removed_from_protocol_
     assert delay_task in finished
     assert isinstance(delay_task.exception(), CommandTimeout)
     assert imap_client.protocol.pending_sync_command is None
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize('command, args', [
+    ('store', ('1', '+FLAGS (FOO)')),
+    ('copy', ('1', 'MAILBOX')),
+    ('move', ('1:1', 'MAILBOX')),
+    ('expunge', ('1:1',)),
+])
+async def test_when_uid_command_times_out__it_can_be_sent_again(event_loop, with_server, advance_time, command, args):
+    with_server.receive(Mail.create(['user']))
+    imap_client = await login_user_async('user', 'pass', select=True, loop=event_loop)
+    conn = with_server.get_connection('user')
+    setattr(conn, command, lambda tag, *_: None)  # the server never answers
+
+    uid_task = asyncio.ensure_future(imap_client.uid(command, *args))
+    await advance_time(imap_client.timeout + 0.1)
+
+    finished, pending = await asyncio.wait([uid_task], timeout=1)
+    assert uid_task in finished
+    assert isinstance(uid_task.exception(), CommandTimeout)
+    assert 0 == len(imap_client.protocol.pending_async_commands)
+
+    delattr(conn, command)  # the server answers again
+    assert 'OK' == (await asyncio.wait_for(imap_client.uid(command, *args), 1)).result
 
 
 @pytest.mark.asyncio()
