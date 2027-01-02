@@ -336,6 +336,39 @@ async def test_select_no_messages(with_server):
 
 
 @pytest.mark.asyncio()
+async def test_uid_validity_is_set_by_select_and_cleared_by_close(with_server):
+    imap_client = await login_user_async('user', 'pass')
+    assert imap_client.uid_validity is None
+
+    await imap_client.select()
+    assert with_server.get_connection('user').uidvalidity == imap_client.uid_validity
+
+    await imap_client.close()
+    assert imap_client.uid_validity is None
+
+
+@pytest.mark.parametrize(
+    ('mailbox', 'server_response', 'expected_result'),
+    [
+        ('UNKNOWN', 'NO no such mailbox', 'NO'),
+        ('INBOX', 'OK Select completed.', 'OK'),
+    ],
+)
+@pytest.mark.asyncio()
+async def test_uid_validity_is_cleared_when_select_has_no_validity(
+    with_server, mailbox, server_response, expected_result
+):
+    imap_client = await login_user_async('user', 'pass', select=True)
+    assert imap_client.uid_validity is not None
+
+    conn = with_server.get_connection('user')
+    conn.select = lambda tag, *args: conn.send_tagged_line(tag, server_response)
+
+    assert expected_result == (await imap_client.select(mailbox)).result
+    assert imap_client.uid_validity is None
+
+
+@pytest.mark.asyncio()
 async def test_examine_no_messages(with_server):
     imap_client = await login_user_async('user', 'pass')
 
