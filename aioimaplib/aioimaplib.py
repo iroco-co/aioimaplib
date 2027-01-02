@@ -424,10 +424,10 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         self.transport.write(data)
 
     async def execute(self, command: Command, scrub: str =None) -> Response:
+        command._timer.cancel()  # the timeout starts when the command is sent
+
         if self.state not in Commands.get(command.name).valid_states:
             raise Abort('command %s illegal in state %s' % (command.name, self.state))
-
-        command._timer.cancel()  # the timeout starts when the command is sent
 
         if self.pending_sync_command is not None:
             await self.pending_sync_command.wait()
