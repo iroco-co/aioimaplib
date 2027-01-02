@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from aioimaplib import Command, CommandTimeout, STOP_WAIT_SERVER_PUSH, AioImapException, Response
-from aioimaplib.imap_testing_server import ImapProtocol
+from aioimaplib.imap_testing_server import ImapProtocol, Mail
 from tests.server_fixture import with_server, login_user_async, advance_time
 
 
@@ -130,6 +130,56 @@ async def test_when_sync_commands_timeout__they_should_be_removed_from_protocol_
     assert delay_task in finished
     assert isinstance(delay_task.exception(), CommandTimeout)
     assert imap_client.protocol.pending_sync_command is None
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize('command, args', [
+    ('store', ('1', '+FLAGS (FOO)')),
+    ('copy', ('1', 'MAILBOX')),
+    ('move', ('1:1', 'MAILBOX')),
+    ('expunge', ('1:1',)),
+])
+async def test_when_uid_command_times_out__it_can_be_sent_again(event_loop, with_server, advance_time, command, args):
+    with_server.receive(Mail.create(['user']))
+    imap_client = await login_user_async('user', 'pass', select=True, loop=event_loop)
+    conn = with_server.get_connection('user')
+    setattr(conn, command, lambda tag, *_: None)  # the server never answers
+
+    uid_task = asyncio.ensure_future(imap_client.uid(command, *args))
+    await advance_time(imap_client.timeout + 0.1)
+
+    finished, pending = await asyncio.wait([uid_task], timeout=1)
+    assert uid_task in finished
+    assert isinstance(uid_task.exception(), CommandTimeout)
+    assert 0 == len(imap_client.protocol.pending_async_commands)
+
+    delattr(conn, command)  # the server answers again
+    assert 'OK' == (await asyncio.wait_for(imap_client.uid(command, *args), 1)).result
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize('command, args', [
+    ('store', ('1', '+FLAGS (FOO)')),
+    ('move', ('1:1', 'MAILBOX')),
+])
+async def test_timeout_starts_when_the_command_is_sent(event_loop, with_server, advance_time, command, args):
+    with_server.receive(Mail.create(['user']))
+    imap_client = await login_user_async('user', 'pass', select=True, loop=event_loop)
+    conn = with_server.get_connection('user')
+    fetch_tags = []
+    conn.fetch = lambda tag, *_: fetch_tags.append(tag)
+
+    fetch_task = asyncio.ensure_future(imap_client.uid('fetch', '1', '(FLAGS)'))
+    uid_task = asyncio.ensure_future(imap_client.uid(command, *args))  # waits for the FETCH
+
+    await advance_time(imap_client.timeout * 0.8)
+    conn.send_untagged_line('1 FETCH (UID 1 FLAGS ())')
+    await asyncio.sleep(0.01)
+    await advance_time(imap_client.timeout * 0.8)
+    conn.send_tagged_line(fetch_tags[0], 'OK FETCH completed.')
+
+    assert 'OK' == (await asyncio.wait_for(fetch_task, 1)).result
+    assert 'OK' == (await asyncio.wait_for(uid_task, 1)).result
 
 
 @pytest.mark.asyncio()

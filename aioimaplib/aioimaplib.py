@@ -424,6 +424,8 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         self.transport.write(data)
 
     async def execute(self, command: Command, scrub: str =None) -> Response:
+        command._timer.cancel()  # the timeout starts when the command is sent
+
         if self.state not in Commands.get(command.name).valid_states:
             raise Abort('command %s illegal in state %s' % (command.name, self.state))
 
@@ -440,6 +442,7 @@ class IMAP4ClientProtocol(asyncio.Protocol):
             self.pending_async_commands[command.untagged_resp_name] = command
 
         self.send(str(command), scrub=scrub)
+        command._reset_timer()
         try:
             await command.wait()
         except CommandTimeout:
@@ -546,15 +549,15 @@ class IMAP4ClientProtocol(asyncio.Protocol):
             FetchCommand(self.new_tag(), message_set, message_parts,
                          prefix='UID' if by_uid else '', loop=self.loop, timeout=timeout))
 
-    async def store(self, *args: str, by_uid: bool = False) -> Response:
+    async def store(self, *args: str, by_uid: bool = False, timeout: float = None) -> Response:
         return await self.execute(
             Command('STORE', self.new_tag(), *args,
-                    prefix='UID' if by_uid else '', untagged_resp_name='FETCH', loop=self.loop))
+                    prefix='UID' if by_uid else '', untagged_resp_name='FETCH', loop=self.loop, timeout=timeout))
 
-    async def expunge(self, *args: str, by_uid=False) -> Response:
+    async def expunge(self, *args: str, by_uid: bool = False, timeout: float = None) -> Response:
         return await self.execute(
             Command('EXPUNGE', self.new_tag(), *args,
-                    prefix='UID' if by_uid else '', loop=self.loop))
+                    prefix='UID' if by_uid else '', loop=self.loop, timeout=timeout))
 
     async def uid(self, command: str, *criteria: str, timeout: float = None) -> Response:
         if self.state not in Commands.get('UID').valid_states:
@@ -563,27 +566,29 @@ class IMAP4ClientProtocol(asyncio.Protocol):
         if command.upper() == 'FETCH':
             return await self.fetch(criteria[0], criteria[1], by_uid=True, timeout=timeout)
         if command.upper() == 'STORE':
-            return await self.store(*criteria, by_uid=True)
+            return await self.store(*criteria, by_uid=True, timeout=timeout)
         if command.upper() == 'COPY':
-            return await self.copy(*criteria, by_uid=True)
+            return await self.copy(*criteria, by_uid=True, timeout=timeout)
         if command.upper() == 'MOVE':
-            return await self.move(*criteria, by_uid=True)
+            return await self.move(*criteria, by_uid=True, timeout=timeout)
         if command.upper() == 'EXPUNGE':
             if 'UIDPLUS' not in self.capabilities:
                 raise Abort('EXPUNGE with uids is only valid with UIDPLUS capability. UIDPLUS not in (%s)' % self.capabilities)
-            return await self.expunge(*criteria, by_uid=True)
+            return await self.expunge(*criteria, by_uid=True, timeout=timeout)
         raise Abort('command UID only possible with COPY, FETCH, EXPUNGE (w/UIDPLUS) or STORE (was %s)' % command.upper())
 
-    async def copy(self, *args: str, by_uid: bool = False) -> Response:
+    async def copy(self, *args: str, by_uid: bool = False, timeout: float = None) -> Response:
         return (await self.execute(
-            Command('COPY', self.new_tag(), *args, prefix='UID' if by_uid else '', loop=self.loop)))
+            Command('COPY', self.new_tag(), *args, prefix='UID' if by_uid else '', loop=self.loop,
+                    timeout=timeout)))
 
-    async def move(self, uid_set: str, mailbox: str, by_uid: bool = False) -> Response:
+    async def move(self, uid_set: str, mailbox: str, by_uid: bool = False, timeout: float = None) -> Response:
         if 'MOVE' not in self.capabilities:
             raise Abort('server has not MOVE capability')
 
         return (await self.execute(
-            Command('MOVE', self.new_tag(), uid_set, mailbox, prefix='UID' if by_uid else '', loop=self.loop)))
+            Command('MOVE', self.new_tag(), uid_set, mailbox, prefix='UID' if by_uid else '', loop=self.loop,
+                    timeout=timeout)))
 
     async def capability(self) -> None: # that should be a Response (would avoid the Optional)
         response = await self.execute(Command('CAPABILITY', self.new_tag(), loop=self.loop))
