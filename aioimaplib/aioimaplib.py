@@ -841,6 +841,7 @@ class IMAP4:
         return await asyncio.wait_for(self.protocol.simple_command('CHECK'), self.timeout)
 
     async def examine(self, mailbox: str = 'INBOX') -> Response:
+        self.protocol.uid_validity = None  # examine opens another mailbox
         return await asyncio.wait_for(self.protocol.simple_command('EXAMINE', mailbox), self.timeout)
 
     async def status(self, mailbox: str, names: str) -> Response:

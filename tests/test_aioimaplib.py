@@ -369,6 +369,15 @@ async def test_uid_validity_is_cleared_when_select_has_no_validity(
 
 
 @pytest.mark.asyncio()
+async def test_uid_validity_is_cleared_by_examine(with_server):
+    imap_client = await login_user_async('user', 'pass', select=True)
+    assert imap_client.uid_validity is not None
+
+    assert 'OK' == (await imap_client.examine('OTHER')).result
+    assert imap_client.uid_validity is None
+
+
+@pytest.mark.asyncio()
 async def test_examine_no_messages(with_server):
     imap_client = await login_user_async('user', 'pass')
 
